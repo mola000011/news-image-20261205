@@ -1,97 +1,99 @@
-#!/usr/bin/env python3.13
-"""Entrypoint for the news-image-20261205 entry.
+#!/usr/bin/env python3
+"""Deliver the finished front page to the harness.
 
-The artwork for this entry is already finished and sits next to this
-file as entry.png, so the job here is deliberately small: hand that
-file over to the harness by copying it into whichever directory the
-MAKEFUN_OUTPUT_DIR environment variable names, then prove the copy
-arrived intact.  Proof means three checks against the values recorded
-when the entry was built -- the SHA-256 digest, the exact byte size,
-and the pixel dimensions.  Any mismatch is a hard failure.
+The artwork for this entry is complete and committed beside this
+script as entry.png.  All that remains at run time is to place a copy
+of it in the directory named by MAKEFUN_OUTPUT_DIR and confirm the
+copy is the exact file that was committed: same digest, same byte
+count, same pixel size.
+
+Everything here uses only the Python standard library.  In
+particular the pixel dimensions are read straight out of the PNG
+header -- the eight-byte signature followed by the IHDR chunk, whose
+first two fields are the width and height as big-endian unsigned
+integers -- so no imaging package is needed at run time.
 """
 
 import hashlib
 import os
 import shutil
+import struct
 import sys
-from pathlib import Path
 
-# Fingerprint of the committed entry.png.  These are facts about the
-# finished artwork, not knobs to tune: if the delivered file disagrees
-# with any of them, something went wrong on the way and we say so.
-RECORDED_SHA256 = "17c65ddd745ea153472d43b3f7404045f8206a5bf6656df44e0092c0fd2e5660"
-RECORDED_BYTES = 149489
-RECORDED_DIMENSIONS = (1024, 1024)
+WANT_DIGEST = "17c65ddd745ea153472d43b3f7404045f8206a5bf6656df44e0092c0fd2e5660"
+WANT_SIZE = 149489
+WANT_WIDTH = 1024
+WANT_HEIGHT = 1024
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def sha256_of(path):
-    """Stream a file through SHA-256 and return the hex digest."""
+def digest_of(path):
+    """Hex SHA-256 of a file, streamed in blocks."""
     hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            hasher.update(chunk)
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 16), b""):
+            hasher.update(block)
     return hasher.hexdigest()
 
 
-def collect_problems(delivered):
-    """Return a list of ways `delivered` differs from the recording."""
-    problems = []
+def png_size(path):
+    """(width, height) parsed from the PNG IHDR header."""
+    with open(path, "rb") as stream:
+        head = stream.read(24)
+    if len(head) < 24 or not head.startswith(PNG_MAGIC):
+        raise ValueError("not a PNG file")
+    width, height = struct.unpack(">II", head[16:24])
+    return width, height
 
-    size_on_disk = delivered.stat().st_size
-    if size_on_disk != RECORDED_BYTES:
-        problems.append(
-            "byte size is %d, expected %d" % (size_on_disk, RECORDED_BYTES)
+
+def fail(message):
+    print("entry delivery failed: %s" % message, file=sys.stderr)
+    return 1
+
+
+def main():
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if not out_dir:
+        return fail("MAKEFUN_OUTPUT_DIR is not set")
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    source = os.path.join(here, "entry.png")
+    if not os.path.isfile(source):
+        return fail("entry.png missing beside main.py at %s" % source)
+
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, "entry.png")
+    shutil.copyfile(source, target)
+
+    actual_size = os.path.getsize(target)
+    if actual_size != WANT_SIZE:
+        return fail(
+            "copied file is %d bytes, expected %d" % (actual_size, WANT_SIZE)
         )
 
-    digest = sha256_of(delivered)
-    if digest != RECORDED_SHA256:
-        problems.append("sha256 is %s, expected %s" % (digest, RECORDED_SHA256))
+    actual_digest = digest_of(target)
+    if actual_digest != WANT_DIGEST:
+        return fail(
+            "copied file sha256 is %s, expected %s" % (actual_digest, WANT_DIGEST)
+        )
 
-    # Imported lazily so a missing PIL only hurts when we actually
-    # reach the dimension check, and the earlier failures still print.
-    from PIL import Image
+    try:
+        width, height = png_size(target)
+    except (OSError, ValueError) as exc:
+        return fail("could not read PNG header of the copy: %s" % exc)
+    if (width, height) != (WANT_WIDTH, WANT_HEIGHT):
+        return fail(
+            "copied image is %dx%d, expected %dx%d"
+            % (width, height, WANT_WIDTH, WANT_HEIGHT)
+        )
 
-    with Image.open(delivered) as picture:
-        if picture.size != RECORDED_DIMENSIONS:
-            problems.append(
-                "dimensions are %r, expected %r"
-                % (picture.size, RECORDED_DIMENSIONS)
-            )
-
-    return problems
-
-
-def run():
-    destination_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    if not destination_dir:
-        print("error: MAKEFUN_OUTPUT_DIR is not set", file=sys.stderr)
-        return 1
-
-    target_dir = Path(destination_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    source = Path(__file__).resolve().parent / "entry.png"
-    if not source.is_file():
-        print("error: source image not found at %s" % source, file=sys.stderr)
-        return 1
-
-    destination = target_dir / "entry.png"
-    shutil.copyfile(source, destination)
-
-    problems = collect_problems(destination)
-    if problems:
-        for problem in problems:
-            print("error: delivered entry.png failed check: %s" % problem,
-                  file=sys.stderr)
-        return 1
-
-    print("entry.png copied to %s and verified against its recording"
-          % destination)
+    print(
+        "entry.png delivered to %s (sha256 and %dx%d header verified)"
+        % (target, width, height)
+    )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main())
